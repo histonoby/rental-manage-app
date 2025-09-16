@@ -25,30 +25,38 @@ st.set_page_config(
 EQUIPMENT_DB = "equipment_database.json"
 TRANSACTION_LOG = "transaction_log.json"
 
-# MRU-F7100JP通信設定
-DEFAULT_READER_IP = "192.168.1.100"
-DEFAULT_READER_PORT = 9004
+# MRU-F5100通信設定
+DEFAULT_READER_IP = "192.168.209.10"  # 仕様書記載のデフォルトIP
+DEFAULT_READER_PORT = 8970  # TCP通信ポート
 
 class RFIDReader:
-    """MRU-F7100JP RFIDリーダー制御クラス"""
+    """MRU-F5100 RFIDリーダー制御クラス"""
     
     def __init__(self, ip: str, port: int):
         self.ip = ip
         self.port = port
         self.socket = None
         self.connected = False
+        self.reader_opened = False
         self.read_queue = queue.Queue()
         self.reading_thread = None
         self.stop_reading = False
         
     def connect(self) -> bool:
-        """リーダーに接続"""
+        """リーダーに接続してOpenRdコマンドを送信"""
         try:
+            # ソケット接続
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.socket.settimeout(5.0)
             self.socket.connect((self.ip, self.port))
-            self.connected = True
-            return True
+            
+            # OpenRdコマンド送信（運用開始）
+            if self.open_reader():
+                self.connected = True
+                return True
+            else:
+                self.socket.close()
+                return False
         except Exception as e:
             st.error(f"接続エラー: {e}")
             self.connected = False
@@ -59,35 +67,165 @@ class RFIDReader:
         self.stop_reading = True
         if self.reading_thread:
             self.reading_thread.join(timeout=1)
+        if self.reader_opened:
+            self.close_reader()
         if self.socket:
             self.socket.close()
         self.connected = False
+        self.reader_opened = False
     
-    def send_command(self, command: bytes) -> Optional[bytes]:
-        """コマンド送信と応答受信"""
-        if not self.connected:
-            return None
+    def calculate_bcc(self, data: bytes) -> bytes:
+        """BCC計算（チェックサム）"""
+        checksum = 0
+        for byte in data:
+            checksum += byte
+        # 二の補数を取る
+        bcc = (256 - (checksum & 0xFF)) & 0xFF
+        return bytes([bcc])
+    
+    def encode_command(self, cmd_type: str, cmd_num: int, data: bytes = b'') -> bytes:
+        """コマンドをFRUシリーズ互換フォーマットにエンコード"""
+        # コマンド構成
+        cmd_bytes = bytes([cmd_num]) + data
+        bcc = self.calculate_bcc(cmd_bytes)
+        cmd_with_bcc = cmd_bytes + bcc
+        
+        # ASCII変換
+        hex_str = cmd_with_bcc.hex().upper()
+        ascii_cmd = hex_str.encode('ascii')
+        
+        # 電文種別追加（P:コマンド）
+        full_cmd = cmd_type.encode('ascii') + ascii_cmd + b'\r\n'
+        return full_cmd
+    
+    def decode_response(self, response: bytes) -> Tuple[bool, Optional[Dict]]:
+        """レスポンスのデコード"""
         try:
-            self.socket.send(command)
-            response = self.socket.recv(1024)
-            return response
+            # CR/LFを除去
+            response = response.rstrip(b'\r\n')
+            if len(response) < 3:
+                return False, None
+            
+            # 電文種別を確認（Q:レスポンス）
+            if response[0:1] != b'Q':
+                return False, None
+            
+            # ASCII to HEX変換
+            hex_str = response[1:].decode('ascii')
+            hex_data = bytes.fromhex(hex_str)
+            
+            # レスポンス解析
+            result = {
+                'cmd_num': hex_data[0],
+                'status': hex_data[1] if len(hex_data) > 1 else None,
+                'data': hex_data[2:-1] if len(hex_data) > 3 else b'',
+                'bcc': hex_data[-1] if len(hex_data) > 0 else None
+            }
+            
+            return True, result
         except Exception as e:
-            st.error(f"通信エラー: {e}")
-            return None
+            return False, None
+    
+    def open_reader(self) -> bool:
+        """OpenRdコマンド送信（運用開始）"""
+        try:
+            # OpenRd (0x00)
+            cmd = self.encode_command('P', 0x00)
+            self.socket.send(cmd)
+            
+            # レスポンス待機
+            response = self.socket.recv(1024)
+            success, result = self.decode_response(response)
+            
+            if success and result['status'] == 0x00:
+                self.reader_opened = True
+                return True
+            else:
+                return False
+        except Exception as e:
+            st.error(f"OpenRdコマンドエラー: {e}")
+            return False
+    
+    def close_reader(self) -> bool:
+        """CloseRdコマンド送信（運用終了）"""
+        try:
+            # CloseRd (0x01)
+            cmd = self.encode_command('P', 0x01)
+            self.socket.send(cmd)
+            
+            # レスポンス待機
+            response = self.socket.recv(1024)
+            success, result = self.decode_response(response)
+            
+            return success and result['status'] == 0x00
+        except Exception:
+            return False
+    
+    def start_inventory(self) -> bool:
+        """インベントリ開始（同期方式）"""
+        try:
+            # StartInv (0x20) - 同期方式(0x02)
+            cmd = self.encode_command('P', 0x20, bytes([0x02]))
+            self.socket.send(cmd)
+            
+            # レスポンス待機
+            response = self.socket.recv(4096)
+            success, result = self.decode_response(response)
+            
+            if success and result['status'] == 0x00:
+                # タグ情報の解析
+                tags = self.parse_tag_info(result['data'])
+                for tag in tags:
+                    self.read_queue.put(tag)
+                return True
+            return False
+        except Exception as e:
+            st.error(f"インベントリエラー: {e}")
+            return False
+    
+    def parse_tag_info(self, data: bytes) -> List[str]:
+        """タグ情報の解析"""
+        tags = []
+        if len(data) < 1:
+            return tags
+        
+        count = data[0]
+        offset = 1
+        
+        for _ in range(count):
+            if offset >= len(data):
+                break
+            
+            # タグ情報長
+            tag_len = data[offset]
+            offset += 1
+            
+            if offset + tag_len > len(data):
+                break
+            
+            # PC（12バイト目）とEPC（14バイト目から）を取得
+            if tag_len >= 14:
+                pc_offset = offset + 12
+                epc_offset = offset + 14
+                
+                # PCから EPC長を計算（先頭バイトを3ビット右シフト）
+                pc = int.from_bytes(data[pc_offset:pc_offset+2], 'big')
+                epc_len = (pc >> 11) * 2  # ワード数からバイト数に変換
+                
+                if epc_offset + epc_len <= offset + tag_len:
+                    epc = data[epc_offset:epc_offset+epc_len].hex().upper()
+                    tags.append(epc)
+            
+            offset += tag_len
+        
+        return tags
     
     def read_tag_once(self) -> Optional[str]:
-        """タグを1回読み取り"""
-        # MRU-F7100JPの読み取りコマンド（例）
-        # 実際のコマンドは機器のマニュアルに従って調整してください
-        read_cmd = b'\x02\x00\x21\x00\x00\x23\x03'
-        response = self.send_command(read_cmd)
-        
-        if response:
-            # レスポンス解析（実際のフォーマットに合わせて調整必要）
-            # ここでは簡略化した例
-            if len(response) > 10:
-                tag_id = response[5:21].hex().upper()
-                return tag_id
+        """タグを1回読み取り（インベントリ実行）"""
+        if self.start_inventory():
+            tags = self.get_read_tags()
+            if tags:
+                return tags[0]
         return None
     
     def start_continuous_reading(self):
@@ -254,7 +392,7 @@ if "connected" not in st.session_state:
 
 # メインUI
 st.title("📡 RFID計測機器貸出管理システム")
-st.markdown("### MRU-F7100JP対応")
+st.markdown("### マーストーケンソリューション MRU-F5100対応")
 
 # サイドバー - RFID接続設定
 with st.sidebar:
